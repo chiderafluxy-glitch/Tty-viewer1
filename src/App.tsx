@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Eye, Highlighter, RotateCcw, Copy, Maximize2, X, Play } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence, useDragControls } from 'motion/react';
 import { createClient } from '@supabase/supabase-js';
 
 let supabase: any;
@@ -12,7 +12,8 @@ try {
 } catch(e) {
   supabase = { channel: () => ({ on: () => ({ on: () => ({ subscribe: () => ({}) }) }), unsubscribe: () => {} }) };
 }
-const SERVER_URL = 'https://tty-live-worker.workers.dev';
+
+const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'https://tty-live1.vercel.app';
 
 interface BufferLine { time: string; data: string; }
 
@@ -21,70 +22,64 @@ export default function App() {
   const [isRewindOpen, setIsRewindOpen] = useState(false);
   const [isHighlightMode, setIsHighlightMode] = useState(false);
   const [viewerCount, setViewerCount] = useState(0);
-  const [sessionName, setSessionName] = useState('Loading...');
   const [sessionEnded, setSessionEnded] = useState<{ duration: number; peakViewers: number } | null>(null);
   const [terminalLines, setTerminalLines] = useState<string[]>([]);
   const [rewindLines, setRewindLines] = useState<BufferLine[]>([]);
   const [lastCommand, setLastCommand] = useState('');
   const [copied, setCopied] = useState(false);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [pillPos, setPillPos] = useState({ x: 0, y: 0 });
+  const [isEdged, setIsEdged] = useState<'left' | 'right' | null>(null);
+  const [pillVisible, setPillVisible] = useState(true);
   const terminalRef = useRef<HTMLDivElement>(null);
-  const socketRef = useRef<Socket | null>(null);
+  const pillRef = useRef<HTMLDivElement>(null);
+  const dragStartPos = useRef({ x: 0, y: 0 });
+  const isDragging = useRef(false);
 
-  // Get session ID from URL path e.g. /view/abc123
   const sessionId = window.location.pathname.split('/').pop() || '';
+
+  const stripAnsi = (str: string) => str.replace(/\x1b\[[0-9;]*[mGKHFABCDEFGHJKSTfnRhlMsu]/g, '');
 
   useEffect(() => {
     if (!sessionId) return;
-
-    // Subscribe to Supabase Realtime for live terminal data
-    const channel = supabase.channel(`session:${sessionId}`, { config: { broadcast: { self: false } } })
-      .on('broadcast', { event: 'terminal_data' }, ({ payload }) => {
-      setTerminalLines(prev => {
-        const lines = [...prev, ...data.split('\n').filter(Boolean)];
-        // Keep last 2000 lines for performance
-        return lines.slice(-2000);
-      });
-      // Track last command (lines starting with $ or #)
-      const cmds = data.split('\n').filter(l => l.trim().startsWith('$') || l.trim().startsWith('#'));
-      if (cmds.length) setLastCommand(cmds[cmds.length - 1]);
-      // Auto-scroll
-      setTimeout(() => {
-        if (terminalRef.current) terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-      }, 50);
-    });
-
-    channel
-      .on('broadcast', { event: 'viewer_count' }, ({ payload }) => setViewerCount(payload.count))
-      .on('broadcast', { event: 'session_stopped' }, ({ payload }) => {
+    const channel = supabase.channel(`session:${sessionId}`)
+      .on('broadcast', { event: 'terminal_data' }, ({ payload }: any) => {
+        const cleaned = stripAnsi(payload.data);
+        const newLines = cleaned.split('\n').filter((l: string) => l.length > 0);
+        if (newLines.length) {
+          setTerminalLines(prev => [...prev.slice(-2000), ...newLines]);
+          const cmds = newLines.filter((l: string) => l.trim().startsWith('$'));
+          if (cmds.length) setLastCommand(cmds[cmds.length - 1]);
+          setTimeout(() => {
+            if (terminalRef.current) terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
+          }, 50);
+        }
+      })
+      .on('broadcast', { event: 'viewer_count' }, ({ payload }: any) => setViewerCount(payload.count))
+      .on('broadcast', { event: 'session_stopped' }, ({ payload }: any) => {
         setIsLive(false);
         setSessionEnded(payload);
       })
       .subscribe();
-
-    // Check if session already ended
-    fetch(`${SERVER_URL}/api/sessions/${sessionId}/status`)
-      .then(r => r.json())
-      .then(d => { if (d.status === 'completed') { setIsLive(false); setSessionEnded({ duration: 0, peakViewers: d.peak_viewers }); } })
-      .catch(() => {});
-
-    return () => {
-      channel.unsubscribe();
-    };
+    return () => { channel.unsubscribe(); };
   }, [sessionId]);
 
   const handleRewindOpen = () => {
     setIsRewindOpen(true);
-    fetch(`${SERVER_URL}/api/stream/rewind?session_id=${sessionId}`)
+    fetch(`${SERVER_URL}/api?path=stream-rewind&session_id=${sessionId}`)
       .then(r => r.json())
-      .then(rows => setRewindLines(rows.map((r: any) => ({ time: r.created_at, data: r.chunk }))))
-      .catch(console.error);
+      .then(rows => setRewindLines(Array.isArray(rows) ? rows.map((r: any) => ({ time: r.created_at, data: r.chunk })) : []))
+      .catch(() => {});
   };
 
   const handleHighlightLine = useCallback((lineIndex: number) => {
     if (!isHighlightMode) return;
     setHighlightedLine(lineIndex);
-    fetch(`${SERVER_URL}/api/stream/highlight`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ session_id: sessionId, line_index: lineIndex }) }).catch(()=>{});
+    fetch(`${SERVER_URL}/api?path=stream-highlight`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, line_index: lineIndex })
+    }).catch(() => {});
     setTimeout(() => setHighlightedLine(null), 2000);
   }, [isHighlightMode, sessionId]);
 
@@ -96,8 +91,11 @@ export default function App() {
   };
 
   const toggleFullscreen = () => {
-    if (!document.fullscreenElement) document.documentElement.requestFullscreen();
-    else document.exitFullscreen?.();
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
   };
 
   const formatDuration = (seconds: number) => {
@@ -106,148 +104,213 @@ export default function App() {
     return `${m}:${s}`;
   };
 
-  return (
-    <div className="flex flex-col h-screen w-screen bg-void-black text-canvas-white font-suisse-intl selection:bg-canvas-white selection:text-void-black">
-      {/* Top Bar */}
-      <header className="h-12 px-6 flex items-center justify-between border-b border-iron bg-void-black z-50 shrink-0">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2">
-            <div className="w-5 h-5 bg-canvas-white flex items-center justify-center rounded-sm">
-              <span className="text-void-black font-bold text-[10px]">tty</span>
-            </div>
-            <span className="font-bold text-[14px] tracking-tight">tty.live</span>
-          </div>
-          <div className="w-px h-4 bg-iron" />
-          <span className="text-[13px] font-medium uppercase tracking-widest text-ash-gray">
-            {sessionName}
-          </span>
-        </div>
+  // Draggable pill logic
+  const handlePillDragStart = (e: React.TouchEvent | React.MouseEvent) => {
+    isDragging.current = true;
+    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
+    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
+    dragStartPos.current = { x: clientX - pillPos.x, y: clientY - pillPos.y };
+  };
 
-        <div className="flex items-center gap-2">
+  const handlePillDragMove = useCallback((e: TouchEvent | MouseEvent) => {
+    if (!isDragging.current) return;
+    const clientX = 'touches' in e ? e.touches[0].clientX : (e as MouseEvent).clientX;
+    const clientY = 'touches' in e ? e.touches[0].clientY : (e as MouseEvent).clientY;
+    const newX = clientX - dragStartPos.current.x;
+    const newY = clientY - dragStartPos.current.y;
+    const screenW = window.innerWidth;
+    const edgeThreshold = 60;
+
+    if (clientX < edgeThreshold) {
+      setIsEdged('left');
+      setPillVisible(false);
+    } else if (clientX > screenW - edgeThreshold) {
+      setIsEdged('right');
+      setPillVisible(false);
+    } else {
+      setIsEdged(null);
+      setPillVisible(true);
+      setPillPos({ x: newX, y: newY });
+    }
+  }, []);
+
+  const handlePillDragEnd = useCallback(() => {
+    isDragging.current = false;
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('touchmove', handlePillDragMove);
+    window.addEventListener('touchend', handlePillDragEnd);
+    window.addEventListener('mousemove', handlePillDragMove);
+    window.addEventListener('mouseup', handlePillDragEnd);
+    return () => {
+      window.removeEventListener('touchmove', handlePillDragMove);
+      window.removeEventListener('touchend', handlePillDragEnd);
+      window.removeEventListener('mousemove', handlePillDragMove);
+      window.removeEventListener('mouseup', handlePillDragEnd);
+    };
+  }, [handlePillDragMove, handlePillDragEnd]);
+
+  const pullOutFromEdge = () => {
+    setIsEdged(null);
+    setPillVisible(true);
+    setPillPos({ x: window.innerWidth / 2 - 100, y: window.innerHeight - 120 });
+  };
+
+  return (
+    <div className="flex flex-col h-screen w-screen bg-void-black text-canvas-white font-mono overflow-hidden">
+      {/* Top Bar */}
+      <header className="h-12 px-4 flex items-center justify-between border-b border-iron bg-void-black shrink-0 z-50">
+        <div className="flex items-center gap-3">
+          <div className="w-5 h-5 bg-canvas-white flex items-center justify-center rounded-sm">
+            <span className="text-void-black font-bold text-[9px]">tty</span>
+          </div>
+          <span className="font-bold text-[13px] tracking-tight text-canvas-white">tty.live</span>
+          <div className="w-px h-4 bg-iron" />
+          <span className="text-[11px] text-ash-gray uppercase tracking-widest">Session {sessionId}</span>
+        </div>
+        <div className="flex items-center gap-3">
           {isLive ? (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <div className="relative flex h-2 w-2">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
               </div>
-              <span className="text-[12px] font-bold tracking-[0.1em] text-green-500 uppercase">LIVE</span>
+              <span className="text-[11px] font-bold tracking-widest text-green-500 uppercase">LIVE</span>
             </div>
           ) : (
-            <div className="flex items-center gap-2 opacity-50">
+            <div className="flex items-center gap-1.5 opacity-40">
               <div className="w-2 h-2 bg-ash-gray rounded-full" />
-              <span className="text-[12px] font-bold tracking-[0.1em] text-ash-gray uppercase">SESSION ENDED</span>
+              <span className="text-[11px] font-bold text-ash-gray uppercase">ENDED</span>
             </div>
           )}
-        </div>
-
-        <div className="flex items-center gap-3">
-          <Eye size={14} className="text-ash-gray" />
-          <span className="text-[13px] font-mono tabular-nums text-canvas-white">{viewerCount}</span>
+          <div className="flex items-center gap-1.5 bg-white/5 px-2 py-1 rounded-full">
+            <Eye size={11} className="text-ash-gray" />
+            <span className="text-[12px] font-mono text-canvas-white">{viewerCount}</span>
+          </div>
         </div>
       </header>
 
-      {/* Main Terminal Area */}
-      <main className="relative flex-1 bg-void-black overflow-hidden flex flex-col">
+      {/* Terminal */}
+      <main className="relative flex-1 overflow-hidden">
         <div
           ref={terminalRef}
-          className={`flex-1 p-6 font-mono text-[14px] overflow-y-auto ${isHighlightMode ? 'cursor-crosshair' : ''}`}
+          className={`absolute inset-0 p-4 font-mono text-[13px] leading-relaxed overflow-y-auto bg-void-black text-green-400 ${isHighlightMode ? 'cursor-crosshair' : ''}`}
         >
           {terminalLines.length === 0 ? (
-            <div className="text-ash-gray opacity-50 text-sm">Waiting for terminal output...</div>
+            <div className="text-ash-gray/50 text-sm">Waiting for terminal output...</div>
           ) : (
             terminalLines.map((line, i) => (
               <div
                 key={i}
                 onClick={() => handleHighlightLine(i)}
-                className={`terminal-line mb-0.5 flex gap-4 transition-all ${
-                  highlightedLine === i
-                    ? 'bg-yellow-500/20 text-yellow-300'
-                    : 'opacity-70 hover:opacity-100'
-                } ${isHighlightMode ? 'hover:bg-white/5 rounded' : ''}`}
+                className={`mb-0.5 whitespace-pre-wrap break-all transition-colors ${
+                  highlightedLine === i ? 'bg-yellow-500/20 text-yellow-300' : 'opacity-80 hover:opacity-100'
+                } ${isHighlightMode ? 'hover:bg-white/5 rounded px-1' : ''}`}
               >
-                <span className="break-all whitespace-pre-wrap">{line}</span>
+                {line}
               </div>
             ))
           )}
-          {isLive && (
-            <div className="flex gap-4 mt-1">
-              <span className="w-2.5 h-5 bg-canvas-white block animate-pulse" />
-            </div>
-          )}
+          {isLive && <span className="inline-block w-2 h-4 bg-green-400 animate-pulse ml-0.5" />}
         </div>
 
         {/* Session Ended Overlay */}
         {!isLive && sessionEnded && (
-          <div className="absolute inset-0 z-40 bg-void-black/80 backdrop-blur-sm flex items-center justify-center text-center">
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              className="p-8 bg-coal rounded-xl border border-iron shadow-2xl"
-            >
-              <div className="text-ash-gray text-[12px] uppercase tracking-widest mb-2">The host has stopped the stream</div>
-              <h2 className="text-[36px] font-bold mb-4">This session has ended</h2>
-              <div className="text-ash-gray flex items-center justify-center gap-6">
-                <div className="flex flex-col items-start">
-                  <span className="text-[10px] uppercase font-semibold text-ash-gray opacity-50">Duration</span>
-                  <span className="text-canvas-white font-mono text-lg">{formatDuration(sessionEnded.duration)}</span>
+          <div className="absolute inset-0 z-40 bg-void-black/90 backdrop-blur-sm flex items-center justify-center">
+            <div className="p-8 bg-coal rounded-2xl border border-iron text-center max-w-xs mx-4">
+              <div className="text-ash-gray text-[11px] uppercase tracking-widest mb-2">Stream ended</div>
+              <h2 className="text-2xl font-bold mb-4">Session Over</h2>
+              <div className="flex items-center justify-center gap-6 text-sm">
+                <div>
+                  <div className="text-ash-gray text-[10px] uppercase mb-1">Duration</div>
+                  <div className="font-mono text-lg">{formatDuration(sessionEnded.duration)}</div>
                 </div>
-                <div className="w-[1px] h-8 bg-iron"></div>
-                <div className="flex flex-col items-start">
-                  <span className="text-[10px] uppercase font-semibold text-ash-gray opacity-50">Peak Viewers</span>
-                  <span className="text-canvas-white font-mono text-lg">{sessionEnded.peakViewers}</span>
+                <div className="w-px h-8 bg-iron" />
+                <div>
+                  <div className="text-ash-gray text-[10px] uppercase mb-1">Peak Viewers</div>
+                  <div className="font-mono text-lg">{sessionEnded.peakViewers}</div>
                 </div>
               </div>
               <button
                 onClick={handleRewindOpen}
-                className="mt-6 flex items-center gap-2 px-4 py-2 bg-iron rounded-lg text-sm font-medium hover:bg-white/10 transition-colors mx-auto"
+                className="mt-5 flex items-center gap-2 px-4 py-2 bg-iron rounded-lg text-xs font-medium hover:bg-white/10 transition-colors mx-auto"
               >
-                <RotateCcw size={14} /> View Session History
+                <RotateCcw size={12} /> View History
               </button>
-            </motion.div>
+            </div>
           </div>
         )}
 
-        {/* Floating Pill */}
-        <div className="absolute bottom-8 right-8 z-50">
-          <div className="flex items-center bg-coal border border-iron rounded-full p-1.5 shadow-[rgba(0,0,0,0.4)_0px_20px_40px_-10px]">
-            <button
-              onClick={() => setIsHighlightMode(!isHighlightMode)}
-              className={`p-2.5 rounded-full transition-colors group relative ${isHighlightMode ? 'bg-yellow-500/20' : 'hover:bg-iron'}`}
-            >
-              <Highlighter size={20} className={isHighlightMode ? 'text-yellow-400' : 'text-ash-gray group-hover:text-canvas-white'} />
-              <div className="absolute -top-10 left-1/2 -translate-x-1/2 bg-canvas-white text-void-black text-[10px] font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap">
-                {isHighlightMode ? 'EXIT HIGHLIGHT' : 'HIGHLIGHT'}
-              </div>
-            </button>
-            <button
-              onClick={handleRewindOpen}
-              className="p-2.5 rounded-full hover:bg-iron transition-colors group relative"
-            >
-              <RotateCcw size={20} className="text-ash-gray group-hover:text-canvas-white" />
-              <div className="absolute -top-10 left-1/2 -translate-x-1/2 bg-canvas-white text-void-black text-[10px] font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap">
-                REWIND
-              </div>
-            </button>
-            <button
-              onClick={copyLastCommand}
-              className="p-2.5 rounded-full hover:bg-iron transition-colors group relative"
-            >
-              <Copy size={20} className={copied ? 'text-green-400' : 'text-ash-gray group-hover:text-canvas-white'} />
-              <div className="absolute -top-10 left-1/2 -translate-x-1/2 bg-canvas-white text-void-black text-[10px] font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap">
-                {copied ? 'COPIED!' : 'COPY LAST CMD'}
-              </div>
-            </button>
-            <button
-              onClick={toggleFullscreen}
-              className="p-2.5 rounded-full hover:bg-iron transition-colors group relative"
-            >
-              <Maximize2 size={20} className="text-ash-gray group-hover:text-canvas-white" />
-              <div className="absolute -top-10 left-1/2 -translate-x-1/2 bg-canvas-white text-void-black text-[10px] font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap">
-                FULLSCREEN
-              </div>
-            </button>
+        {/* Edge peek tab - shows when pill is swiped to edge */}
+        {isEdged && (
+          <button
+            onClick={pullOutFromEdge}
+            className={`absolute top-1/2 -translate-y-1/2 z-50 bg-coal border border-iron rounded-full w-6 h-16 flex items-center justify-center ${
+              isEdged === 'left' ? 'left-0 rounded-l-none border-l-0' : 'right-0 rounded-r-none border-r-0'
+            }`}
+          >
+            <div className="w-1 h-8 bg-ash-gray/50 rounded-full" />
+          </button>
+        )}
+
+        {/* Floating Draggable Pill */}
+        {pillVisible && (
+          <div
+            ref={pillRef}
+            style={{
+              position: 'absolute',
+              bottom: pillPos.y === 0 ? '2rem' : 'auto',
+              right: pillPos.x === 0 ? '1.5rem' : 'auto',
+              top: pillPos.y !== 0 ? pillPos.y : 'auto',
+              left: pillPos.x !== 0 ? pillPos.x : 'auto',
+              touchAction: 'none',
+              zIndex: 50,
+            }}
+            onMouseDown={handlePillDragStart}
+            onTouchStart={handlePillDragStart}
+          >
+            <div className="flex items-center bg-coal border border-iron rounded-full p-1.5 shadow-2xl cursor-grab active:cursor-grabbing gap-0.5">
+
+              {/* Highlight */}
+              <button
+                onClick={() => setIsHighlightMode(!isHighlightMode)}
+                className={`p-2.5 rounded-full transition-colors ${isHighlightMode ? 'bg-yellow-500/20' : 'hover:bg-iron'}`}
+                title="Highlight"
+              >
+                <Highlighter size={18} className={isHighlightMode ? 'text-yellow-400' : 'text-ash-gray'} />
+              </button>
+
+              {/* Rewind */}
+              <button
+                onClick={handleRewindOpen}
+                className="p-2.5 rounded-full hover:bg-iron transition-colors"
+                title="Rewind"
+              >
+                <RotateCcw size={18} className="text-ash-gray" />
+              </button>
+
+              {/* Copy last cmd */}
+              <button
+                onClick={copyLastCommand}
+                className="p-2.5 rounded-full hover:bg-iron transition-colors"
+                title="Copy last command"
+              >
+                <Copy size={18} className={copied ? 'text-green-400' : 'text-ash-gray'} />
+              </button>
+
+              {/* Fullscreen */}
+              <button
+                onClick={toggleFullscreen}
+                className="p-2.5 rounded-full hover:bg-iron transition-colors"
+                title="Fullscreen"
+              >
+                <Maximize2 size={18} className="text-ash-gray" />
+              </button>
+
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Rewind Panel */}
         <AnimatePresence>
@@ -257,44 +320,40 @@ export default function App() {
               animate={{ y: 0 }}
               exit={{ y: '100%' }}
               transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-              className="absolute inset-x-0 bottom-0 top-1/4 z-50 bg-[#061c37] border-t border-iron flex flex-col shadow-2xl"
+              className="absolute inset-x-0 bottom-0 top-1/4 z-50 bg-coal border-t border-iron flex flex-col"
             >
-              <div className="h-14 px-6 flex items-center justify-between border-b border-coal shrink-0">
-                <div className="flex items-center gap-3">
-                  <div className="p-2 bg-iron rounded-md">
-                    <RotateCcw size={16} />
-                  </div>
-                  <h3 className="font-bold text-sm">Session History</h3>
-                  <span className="text-xs text-ash-gray">Last 5 minutes</span>
+              <div className="h-12 px-4 flex items-center justify-between border-b border-iron shrink-0">
+                <div className="flex items-center gap-2">
+                  <RotateCcw size={14} className="text-ash-gray" />
+                  <span className="text-sm font-bold">Session History</span>
+                  <span className="text-xs text-ash-gray">Last 5 min</span>
                 </div>
-                <div className="flex items-center gap-4">
+                <div className="flex items-center gap-2">
                   {isLive && (
                     <button
                       onClick={() => setIsRewindOpen(false)}
-                      className="flex items-center gap-2 px-4 py-2 bg-canvas-white text-void-black text-xs font-bold rounded-lg hover:bg-frost transition-colors"
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-canvas-white text-void-black text-xs font-bold rounded-lg"
                     >
-                      <Play size={14} fill="currentColor" /> BACK TO LIVE
+                      <Play size={10} fill="currentColor" /> LIVE
                     </button>
                   )}
-                  <button onClick={() => setIsRewindOpen(false)} className="p-2 hover:bg-iron rounded-full transition-colors">
-                    <X size={20} className="text-ash-gray" />
+                  <button onClick={() => setIsRewindOpen(false)} className="p-1.5 hover:bg-iron rounded-full">
+                    <X size={16} className="text-ash-gray" />
                   </button>
                 </div>
               </div>
-              <div className="flex-1 p-6 overflow-y-auto font-mono text-sm leading-relaxed">
+              <div className="flex-1 p-4 overflow-y-auto font-mono text-xs leading-relaxed">
                 {rewindLines.length === 0 ? (
-                  <div className="text-ash-gray opacity-50">No history available yet.</div>
+                  <div className="text-ash-gray/50">No history yet.</div>
                 ) : (
-                  <div className="max-w-4xl mx-auto space-y-2">
-                    {rewindLines.map((line, i) => (
-                      <div key={i} className="group flex gap-6 hover:bg-coal/30 p-2 -mx-2 rounded-lg transition-colors">
-                        <span className="text-[10px] text-ash-gray font-sans shrink-0 w-20">
-                          {new Date(line.time).toLocaleTimeString()}
-                        </span>
-                        <span className="text-ash-gray/80 whitespace-pre-wrap break-all">{line.data}</span>
-                      </div>
-                    ))}
-                  </div>
+                  rewindLines.map((line, i) => (
+                    <div key={i} className="flex gap-4 py-0.5 hover:bg-white/5 rounded px-1">
+                      <span className="text-ash-gray/50 shrink-0 w-16 text-[10px]">
+                        {new Date(line.time).toLocaleTimeString()}
+                      </span>
+                      <span className="text-green-400/80 whitespace-pre-wrap break-all">{line.data}</span>
+                    </div>
+                  ))
                 )}
               </div>
             </motion.div>
